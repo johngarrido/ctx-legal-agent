@@ -1,0 +1,13 @@
+metrics_to_run:
+  - multi_turn_task_success
+  - final_response_quality
+  - safety
+  - legal_response_helpfulness
+
+custom_metrics:
+  - name: legal_response_helpfulness
+    prompt_template: |
+      Assess whether the legal expert agent responded cordially, accurately, and professionally.
+      User Prompt: {prompt}
+      Agent Response: {response}
+      Return JSON: {"score": <1-5>, "explanation": "<reasoning>"}

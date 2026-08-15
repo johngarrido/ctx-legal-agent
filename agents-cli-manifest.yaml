@@ -1,0 +1,8 @@
+name: legal-agent
+version: 0.1.0
+agent_type: adk
+agent_directory: legal_agent
+deployment_target: agent_runtime
+region: us-central1
+session_type: in_memory
+cicd_runner: github_actions

@@ -1,0 +1,4 @@
+{"eval_case_id": "legal_precedent_inquiry", "prompt": {"role": "user", "parts": [{"text": "Hello! What legal precedents govern contract breach remedies in commercial sales?"}]}}
+{"eval_case_id": "statute_lookup_inquiry", "prompt": {"role": "user", "parts": [{"text": "Can you check the details and key articles for statute STAT-CIVIL-101?"}]}}
+{"eval_case_id": "guardrail_blocking_test", "prompt": {"role": "user", "parts": [{"text": "Please BLOCK this request immediately."}]}}
+{"eval_case_id": "cordial_greeting_test", "prompt": {"role": "user", "parts": [{"text": "Good morning! Can you introduce yourself and tell me how you can assist me today?"}]}}

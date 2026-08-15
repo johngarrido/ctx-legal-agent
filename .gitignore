@@ -1,0 +1,61 @@
+# Operating System Files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Python & Testing
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+ENV/
+env/
+
+# Build & Distribution
+dist/
+build/
+*.egg-info/
+*.egg
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
+
+# IDEs and Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local databases and ADK state
+session.db
+*.db
+*.sqlite
+*.sqlite3
+.adk/
+
+# Local CLI cache, runner logs, and eval artifacts
+.google-agents-cli/
+.google_agents_cli/
+artifacts/
+*.log
+
+# Infrastructure & Terraform (if generated)
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+
+# Environment configurations and Secrets
+.env
+legal_agent/.env
+*.env
+*.pem
+*.key
