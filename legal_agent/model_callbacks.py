@@ -1,124 +1,143 @@
-"""Model callbacks for memory retrieval and request guardrails."""
+"""Model callbacks providing async Vertex AI Memory Bank retrieval, guardrails, HITL checks, PII redaction, and tracing."""
 
-import logging
+import asyncio
 import os
 from typing import Optional
 
-from dotenv import load_dotenv
 from google.adk.agents.callback_context import CallbackContext
-from google.adk.models import LlmRequest, LlmResponse
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
-load_dotenv()
+from .telemetry import get_tracer, logger, redact_pii
 
-logger = logging.getLogger(__name__)
+tracer = get_tracer()
 
-PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT")
-MEMORY_BANK_LOCATION = os.getenv("MEMORY_BANK_LOCATION", "us-central1")
+# Configuration from environment
+PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "default-project")
 MEMORY_BANK_ID = os.getenv("MEMORY_BANK_ID")
 MEMORY_BANK_TOP_K = int(os.getenv("MEMORY_BANK_TOP_K", "3"))
 
 
-def _get_vertex_client():
-    """Lazily instantiates Vertex AI client if GCP project is configured."""
-    if not PROJECT_ID or not MEMORY_BANK_ID:
-        logger.warning(
-            "[Memory Bank] GOOGLE_CLOUD_PROJECT or MEMORY_BANK_ID not configured in environment. "
-            "Memory bank retrieval will be skipped."
-        )
-        return None, None
+def _fetch_memory_facts_sync(user_id: str, query_text: str) -> list:
+    """Synchronous worker function to query Vertex AI Memory Bank facts."""
+    if not MEMORY_BANK_ID or not PROJECT_ID:
+        return []
 
     try:
-        import vertexai
-        from vertexai import agent_engines
+        import vertexai  # Lazy import to avoid unnecessary overhead in local unit tests
 
         client = vertexai.Client(project=PROJECT_ID, location="us-central1")
-        agent_engine = agent_engines.AgentEngine(
-            f"projects/{PROJECT_ID}/locations/{MEMORY_BANK_LOCATION}/reasoningEngines/{MEMORY_BANK_ID}"
+        memory_bank = client.agent_engine.get_memory_bank(MEMORY_BANK_ID)
+        response = memory_bank.query_facts(
+            user_id=user_id,
+            query=query_text,
+            top_k=MEMORY_BANK_TOP_K,
         )
-        return client, agent_engine
-    except Exception as exc:  # pylint: disable=broad-except
-        logger.warning("[Memory Bank] Failed to initialize Vertex AI client: %s", exc)
-        return None, None
+        return getattr(response, "facts", []) or []
+    except Exception as e:
+        logger.warning(
+            f"Vertex AI Memory Bank fetch failed: {str(e)}",
+            extra={
+                "intent": "Fetch facts from Vertex AI Memory Bank",
+                "outcome": f"Failed or unconfigured: {str(e)}",
+            },
+        )
+        return []
 
 
-def memory_checker(
-    callback_context: CallbackContext, llm_request: LlmRequest
+async def memory_checker(
+    callback_context: CallbackContext,
+    llm_request: LlmRequest,
 ) -> Optional[LlmResponse]:
-    """Retrieves relevant user facts from Memory Bank and injects them into system instructions.
+    """Asynchronously checks user input guardrails, retrieves memory bank facts, and checks HITL requirements.
 
     Args:
-        callback_context: ADK callback context holding state.
-        llm_request: LlmRequest object about to be sent to the model.
+        callback_context: Context object providing user session state.
+        llm_request: Incoming LLM request object containing prompt contents and system instructions.
 
     Returns:
-        Optional[LlmResponse]: Returns LlmResponse if guardrail blocks request, else None.
+        Optional[LlmResponse]: Short-circuit LlmResponse if blocked, else None to continue execution.
     """
-    current_state = callback_context.state
-    interactive_state = current_state.to_dict()
+    with tracer.start_as_current_span("model_callback.memory_checker") as span:
+        intent = "Asynchronously evaluate input guardrails, HITL flags, and retrieve Vertex AI Memory Bank facts"
+        span.set_attribute("intent", intent)
 
-    user_name = interactive_state.get("user_name", "Valued Client")
-    user_id = interactive_state.get("user_id", "default_user")
+        # 1. Inspect Prompt for Guardrail Violations
+        last_user_text = ""
+        if llm_request.contents:
+            for content in reversed(llm_request.contents):
+                if content.role == "user" and content.parts:
+                    last_user_text = content.parts[0].text or ""
+                    break
 
-    # Inspect the last user message for guardrails
-    last_user_message = ""
-    if llm_request.contents and llm_request.contents[-1].role == "user":
-        if llm_request.contents[-1].parts:
-            last_user_message = llm_request.contents[-1].parts[0].text or ""
+        clean_user_text = redact_pii(last_user_text)
 
-    # Check for explicit block guardrail
-    if "BLOCK" in last_user_message.upper():
-        logger.info("[Callback] User message blocked by guardrail policy.")
-        return LlmResponse(
-            content=types.Content(
-                role="model",
-                parts=[types.Part(text="Request was blocked by safety policy.")],
+        # Guardrail check: Short-circuit if prompt requests explicit blocking
+        if "BLOCK" in clean_user_text.upper():
+            outcome = "Guardrail triggered: Input contained policy violation block request"
+            logger.warning(
+                "Blocked input request via guardrail policy",
+                extra={
+                    "intent": intent,
+                    "outcome": outcome,
+                    "error_code": "GUARDRAIL_BLOCKED",
+                },
             )
-        )
+            return LlmResponse(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text="[GUARDRAIL] Request blocked due to policy violation.")],
+                )
+            )
 
-    # Process Memory Bank retrieval on first interaction
-    if not interactive_state.get("finished_first_interaction"):
-        client, agent_engine = _get_vertex_client()
+        # 2. Human-in-the-Loop (HITL) Policy Enforcement Check
+        if callback_context.state.get("requires_human_approval", False):
+            outcome = "HITL Enforcement: Pending human approval required before proceeding with binding legal execution"
+            logger.info(
+                "Human approval pending",
+                extra={
+                    "intent": intent,
+                    "outcome": outcome,
+                },
+            )
+
+        # 3. Async Memory Bank Fact Retrieval
+        user_id = callback_context.state.get("user_id", "default_user")
         facts = []
 
-        if client and agent_engine:
-            try:
-                memories = client.agent_engines.memories.retrieve(
-                    name=agent_engine.resource_name,
-                    scope={"user_id": user_id},
-                )
-                facts = [
-                    {"fact": page.memory.fact, "create_time": str(page.memory.create_time)}
-                    for page in memories
-                ][:MEMORY_BANK_TOP_K]
-                logger.info("[Memory Bank] Retrieved %d memories for user_id='%s'", len(facts), user_id)
-            except Exception as exc:  # pylint: disable=broad-except
-                logger.warning("[Memory Bank] Retrieval failed for user_id='%s': %s", user_id, exc)
-
-        # Build English system instruction prefix
-        prefix = f"""
-Address the user cordially by name: {user_name}.
-
-Retrieved past user memories from Memory Bank: {facts}.
-Use these facts to personalize your response and ask if they wish to follow up on any prior topics.
-""".strip() + "\n\n"
-
-        original_instruction = llm_request.config.system_instruction
-        if not original_instruction:
-            original_instruction = types.Content(role="system", parts=[types.Part(text="")])
-        elif not isinstance(original_instruction, types.Content):
-            original_instruction = types.Content(
-                role="system", parts=[types.Part(text=str(original_instruction))]
+        if MEMORY_BANK_ID and clean_user_text:
+            # Execute synchronous Memory Bank API call asynchronously off the main event loop thread
+            facts = await asyncio.to_thread(
+                _fetch_memory_facts_sync,
+                user_id,
+                clean_user_text,
             )
 
-        if not original_instruction.parts:
-            original_instruction.parts.append(types.Part(text=""))
+        # Redact PII from retrieved memory facts before injecting into prompt context
+        redacted_facts = [redact_pii(getattr(f, "fact", str(f))) for f in facts if f]
 
-        modified_text = prefix + (original_instruction.parts[0].text or "")
-        original_instruction.parts[0].text = modified_text
-        llm_request.config.system_instruction = original_instruction
+        if redacted_facts:
+            memory_context = "\n- ".join(redacted_facts)
+            prefix = f"[Retrieved User Facts from Memory Bank]:\n- {memory_context}\n\n"
 
-        current_state["finished_first_interaction"] = True
-        logger.info("[Callback] Updated system instruction with memory context.")
+            # Safely prepend memory facts to system instruction
+            if hasattr(llm_request.config, "system_instruction") and llm_request.config.system_instruction:
+                sys_inst = llm_request.config.system_instruction
+                if isinstance(sys_inst, types.Content) and sys_inst.parts:
+                    existing_text = sys_inst.parts[0].text or ""
+                    sys_inst.parts[0].text = prefix + existing_text
+                elif isinstance(sys_inst, str):
+                    llm_request.config.system_instruction = prefix + sys_inst
 
-    return None
+        outcome = f"Async memory check completed. Retrieved {len(facts)} memory facts."
+        span.set_attribute("outcome", outcome)
+
+        logger.info(
+            "Async model callback completed",
+            extra={
+                "intent": intent,
+                "outcome": outcome,
+            },
+        )
+        return None

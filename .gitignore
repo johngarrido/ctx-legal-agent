@@ -41,10 +41,11 @@ session.db
 *.sqlite3
 .adk/
 
-# Local CLI cache, runner logs, and eval artifacts
+# Local CLI cache, runner logs, and eval trace artifacts
 .google-agents-cli/
 .google_agents_cli/
 artifacts/
+eval/traces/
 *.log
 
 # Infrastructure & Terraform (if generated)

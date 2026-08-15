@@ -1,41 +1,58 @@
-"""Agent callbacks for initializing and maintaining session state."""
-
-import logging
-from typing import Optional
+"""Agent lifecycle callbacks with async execution, structured JSON logging, PII redaction, and OpenTelemetry tracing."""
 
 from google.adk.agents.callback_context import CallbackContext
-from google.genai import types
+from .telemetry import get_tracer, logger, redact_pii
 
-logger = logging.getLogger(__name__)
+tracer = get_tracer()
 
 
-def state_init(callback_context: CallbackContext) -> Optional[types.Content]:
-    """Initializes default user session state if not already set.
+async def state_init(callback_context: CallbackContext) -> None:
+    """Asynchronously initializes agent state before the agent turn begins.
 
     Args:
-        callback_context: ADK callback context holding session state.
-
-    Returns:
-        None or Content to override agent response.
+        callback_context: Context object providing access to state and metadata.
     """
-    logger.info("[Callback] Entering state_init Agent Callback")
-    current_state = callback_context.state
-    interactive_state = current_state.to_dict()
+    with tracer.start_as_current_span("agent_callback.state_init") as span:
+        intent = "Initialize agent state and session turn counter"
+        span.set_attribute("intent", intent)
 
-    if interactive_state.get("user_name") is None:
-        logger.info("[Callback] Initializing new session state context")
-        default_context = {
-            "user_id": "garrido",
-            "user_name": "João Garrido",
-            "user_tier": "Premium",
-            "finished_first_interaction": False,
-        }
+        try:
+            # 1. Initialize core state flags if not present
+            if "turns_count" not in callback_context.state:
+                callback_context.state["turns_count"] = 0
 
-        for key, value in default_context.items():
-            current_state[key] = value
+            callback_context.state["turns_count"] += 1
+            turns = callback_context.state["turns_count"]
 
-        return None
+            if "session_status" not in callback_context.state:
+                callback_context.state["session_status"] = "active"
 
-    current_state["first_interaction"] = False
-    logger.info("[Callback] Session state already initialized for user_id='%s'", interactive_state.get("user_id"))
-    return None
+            if "requires_human_approval" not in callback_context.state:
+                callback_context.state["requires_human_approval"] = False
+
+            # Redact user state values if present
+            if "user_name" in callback_context.state:
+                callback_context.state["user_name"] = redact_pii(callback_context.state["user_name"])
+
+            outcome = f"State initialized successfully. Turn count: {turns}, status: {callback_context.state['session_status']}"
+            span.set_attribute("outcome", outcome)
+
+            logger.info(
+                "Agent turn state initialized",
+                extra={
+                    "intent": intent,
+                    "outcome": outcome,
+                    "agent_name": getattr(callback_context, "agent_name", "legal_expert"),
+                },
+            )
+
+        except Exception as e:
+            error_msg = f"Failed to initialize state in callback: {str(e)}"
+            logger.error(
+                error_msg,
+                extra={
+                    "intent": intent,
+                    "outcome": error_msg,
+                    "error_code": "STATE_INIT_ERROR",
+                },
+            )

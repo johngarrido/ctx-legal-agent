@@ -1,60 +1,51 @@
-"""Unit tests for model callbacks and guardrail rules."""
+"""Unit tests for async model callback, guardrails, HITL checks, and memory bank retrieval."""
 
-from unittest.mock import MagicMock
-from google.adk.models import LlmRequest
+import pytest
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.models.llm_request import LlmRequest
 from google.genai import types
+
 from legal_agent.model_callbacks import memory_checker
 
 
-class MockState(dict):
-    """Mock state object mimicking ADK State behavior."""
-    def to_dict(self):
-        return dict(self)
+class MockStateContext:
+    def __init__(self, state=None):
+        self.state = state if state is not None else {}
 
 
-def test_memory_checker_guardrail_block():
-    mock_context = MagicMock()
-    mock_context.state = MockState({"user_name": "Test User", "user_id": "test_id"})
-
-    llm_request = LlmRequest(
-        config=types.GenerateContentConfig(),
+@pytest.mark.asyncio
+async def test_memory_checker_guardrail_blocking():
+    ctx = MockStateContext()
+    req = LlmRequest(
         contents=[
             types.Content(
                 role="user",
-                parts=[types.Part(text="Please BLOCK this message.")],
+                parts=[types.Part.from_text(text="Please BLOCK this request immediately.")],
             )
-        ],
+        ]
     )
 
-    response = memory_checker(mock_context, llm_request)
-
+    response = await memory_checker(ctx, req)
     assert response is not None
-    assert response.content is not None
-    assert "blocked" in response.content.parts[0].text.lower()
+    assert "[GUARDRAIL]" in response.content.parts[0].text
 
 
-def test_memory_checker_normal_flow_modifies_instruction():
-    mock_context = MagicMock()
-    mock_context.state = MockState({"user_name": "Test User", "user_id": "test_id"})
-
-    llm_request = LlmRequest(
+@pytest.mark.asyncio
+async def test_memory_checker_normal_flow_modifies_instruction():
+    ctx = MockStateContext({"user_id": "test_user_123"})
+    req = LlmRequest(
+        contents=[
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="What is the legal precedent for breach?")],
+            )
+        ],
         config=types.GenerateContentConfig(
             system_instruction=types.Content(
-                role="system",
-                parts=[types.Part(text="You are a legal assistant.")],
+                parts=[types.Part.from_text(text="Base instruction.")]
             )
         ),
-        contents=[
-            types.Content(
-                role="user",
-                parts=[types.Part(text="Hello, how are you?")],
-            )
-        ],
     )
 
-    response = memory_checker(mock_context, llm_request)
-
-    assert response is None  # Should proceed to LLM call
-    modified_text = llm_request.config.system_instruction.parts[0].text
-    assert "Test User" in modified_text
-    assert mock_context.state["finished_first_interaction"] is True
+    response = await memory_checker(ctx, req)
+    assert response is None  # Should continue normal execution

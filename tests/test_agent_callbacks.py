@@ -1,32 +1,30 @@
-"""Unit tests for agent state initialization callbacks."""
+"""Unit tests for async agent state initialization callback."""
 
-from unittest.mock import MagicMock
+import pytest
+from google.adk.agents.callback_context import CallbackContext
 from legal_agent.agent_callbacks import state_init
 
 
-class MockState(dict):
-    """Mock state object mimicking ADK State behavior."""
-    def to_dict(self):
-        return dict(self)
+class MockStateContext:
+    def __init__(self, state=None):
+        self.state = state if state is not None else {}
+        self.agent_name = "test_agent"
 
 
-def test_state_init_first_time():
-    mock_context = MagicMock()
-    mock_context.state = MockState()
+@pytest.mark.asyncio
+async def test_state_init_async_execution():
+    ctx = MockStateContext({"user_name": "John Doe john@example.com"})
+    await state_init(ctx)
 
-    result = state_init(mock_context)
-
-    assert result is None
-    assert mock_context.state["user_id"] == "garrido"
-    assert mock_context.state["user_name"] == "João Garrido"
-    assert mock_context.state["user_tier"] == "Premium"
+    assert ctx.state["turns_count"] == 1
+    assert ctx.state["session_status"] == "active"
+    assert "john@example.com" not in ctx.state["user_name"]
+    assert "[REDACTED_EMAIL]" in ctx.state["user_name"]
 
 
-def test_state_init_subsequent_interaction():
-    mock_context = MagicMock()
-    mock_context.state = MockState({"user_name": "João Garrido", "user_id": "garrido"})
+@pytest.mark.asyncio
+async def test_state_init_increments_turns():
+    ctx = MockStateContext({"turns_count": 3})
+    await state_init(ctx)
 
-    result = state_init(mock_context)
-
-    assert result is None
-    assert mock_context.state["first_interaction"] is False
+    assert ctx.state["turns_count"] == 4
